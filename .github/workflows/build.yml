@@ -1,46 +1,35 @@
-name: Build FriendlyWrt
+name: Build NanoPi R76S Audio Low-Latency FriendlyWrt 25.12.5
 
 on:
-  watch:
-    types: started
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag name (leave empty for auto-generated tag)'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Publish GitHub Release in addition to workflow artifacts'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  TARGET_VERSION: '25.12'
+  TARGET_FULL_VERSION: '25.12.5'
+  TARGET_CPU: 'rk3576'
+  TARGET_MODEL: 'NanoPi-R76S-Audio-LL'
+
 jobs:
-  prepare_release:
-    runs-on: ubuntu-22.04
-    if: github.event.repository.owner.id == github.event.sender.id
-    steps:
-    - name: Get release tag
-      id: release_tag
-      run: |
-        release_tag="FriendlyWrt-$(date +%Y-%m-%d)"
-        echo "release_tag=$release_tag" >> $GITHUB_OUTPUT
-
-    - name: Create empty release
-      id: release
-      uses: softprops/action-gh-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ steps.release_tag.outputs.release_tag }}
-        draft: false
-        prerelease: false
-    outputs:
-      release_tag: ${{ steps.release_tag.outputs.release_tag }}
-      upload_url: ${{ steps.release.outputs.upload_url }}
-
   build_friendlywrt:
-    needs: prepare_release
     runs-on: ubuntu-22.04
-    if: github.event.repository.owner.id == github.event.sender.id
-    strategy:
-      matrix:
-        VERSION: ['25.12', '24.10']
-        SET: [docker, non-docker]
-
     steps:
     - name: Checkout
       uses: actions/checkout@v4
 
-    - name: Initialization environment
+    - name: Initialize build environment
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
@@ -59,49 +48,54 @@ jobs:
         mkdir -p ./artifact
         sudo swapoff -a || true
         sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk /usr/local/share/boost /opt/ghc 2>/dev/null || true
+        df -h
         echo "cores: $(nproc)"
 
-    - name: Download source
+    - name: Download FriendlyWrt source (rk3576 / master-v25.12)
       run: |
-        mkdir project
+        mkdir -p project
         cd project
-        repo init --depth=1 -u https://github.com/friendlyarm/friendlywrt_manifests -b master-v${{ matrix.VERSION }} \
-                -m rk3399.xml --repo-url=https://github.com/friendlyarm/repo  --no-clone-bundle
+        repo init --depth=1 -u https://github.com/friendlyarm/friendlywrt_manifests -b master-v${TARGET_VERSION} \
+                -m ${TARGET_CPU}.xml --repo-url=https://github.com/friendlyarm/repo --no-clone-bundle
 
         repo sync -c friendlywrt --no-clone-bundle
         repo sync -c configs --no-clone-bundle
         repo sync -c device/common --no-clone-bundle
         repo sync -c device/friendlyelec --no-clone-bundle
         repo sync -c scripts --no-clone-bundle
-        repo sync -c scripts/sd-fuse  --no-clone-bundle
-        repo sync -c toolchain  --no-clone-bundle
+        repo sync -c scripts/sd-fuse --no-clone-bundle
+        repo sync -c toolchain --no-clone-bundle
 
-    - name: Apply customizations
+    - name: Apply OpenWrt package customizations
       run: |
         cd project
-        source ../scripts/custome_config.sh
+        bash ../scripts/custome_config.sh
 
     - name: Prepare dot config and feeds
       run: |
         cd project
-        [ "${{ matrix.SET }}" == "docker" ] && SUFFIX="-docker"
-        DIST_DIR=friendlywrt$(echo ${{ matrix.VERSION }}|awk -F . '{print $1}')${SUFFIX}
-        CONFIG=rockchip${SUFFIX}
+        DIST_DIR="friendlywrt25"
+        CONFIG="rockchip"
         cat > .current_config.mk <<EOL
-        . device/friendlyelec/rk3399/base.mk
+        . device/friendlyelec/${TARGET_CPU}/base.mk
         TARGET_IMAGE_DIRNAME=${DIST_DIR}
         TARGET_FRIENDLYWRT_CONFIG=${CONFIG}
         EOL
         DEBUG_DOT_CONFIG=1 ./build.sh friendlywrt
 
-    - name: Download package
+    - name: Verify OpenWrt dot config
+      run: |
+        cd project
+        bash ../scripts/verify_openwrt_config.sh friendlywrt/.config ../artifact/openwrt-config-verify.txt
+
+    - name: Download OpenWrt packages
       run: |
         cd project/friendlywrt
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
 
-    - name: Compile friendlyWrt
+    - name: Compile FriendlyWrt rootfs
       id: compile
       continue-on-error: true
       run: |
@@ -111,7 +105,7 @@ jobs:
           make -j1 V=s
         fi
 
-    - name: Check the result and try again
+    - name: Retry FriendlyWrt compilation if needed
       if: steps.compile.outcome == 'failure'
       run: |
         cd project/friendlywrt
@@ -122,21 +116,20 @@ jobs:
       run: |
         cd project
         source .current_config.mk
-        [ "${{ matrix.SET }}" == "docker" ] && SUFFIX="-docker"
-        rootfs_filename="rootfs-friendlywrt-${{ matrix.VERSION }}${SUFFIX}.tgz"
-        tar czf ../artifact/${rootfs_filename} ${FRIENDLYWRT_SRC}/${FRIENDLYWRT_ROOTFS} \
-              ${FRIENDLYWRT_SRC}/${FRIENDLYWRT_PACKAGE_DIR}
-        echo "rootfs_filename=$rootfs_filename" >> $GITHUB_OUTPUT
+        rootfs_filename="rootfs-friendlywrt-${TARGET_VERSION}.tgz"
+        tar czf "../artifact/${rootfs_filename}" \
+          "${FRIENDLYWRT_SRC}/${FRIENDLYWRT_ROOTFS}" \
+          "${FRIENDLYWRT_SRC}/${FRIENDLYWRT_PACKAGE_DIR}"
+        echo "rootfs_filename=${rootfs_filename}" >> "$GITHUB_OUTPUT"
 
     - name: Create host package-manager bundle
       id: create_host_pm_package
-      if: matrix.SET == 'non-docker'
       run: |
         cd project
         source .current_config.mk
         PM_BIN=
-        [ -f ${FRIENDLYWRT_SRC}/staging_dir/host/bin/apk ]  && PM_BIN=${FRIENDLYWRT_SRC}/staging_dir/host/bin/apk
-        [ -f ${FRIENDLYWRT_SRC}/staging_dir/host/bin/opkg ] && PM_BIN=${FRIENDLYWRT_SRC}/staging_dir/host/bin/opkg
+        [ -f "${FRIENDLYWRT_SRC}/staging_dir/host/bin/apk" ]  && PM_BIN="${FRIENDLYWRT_SRC}/staging_dir/host/bin/apk"
+        [ -f "${FRIENDLYWRT_SRC}/staging_dir/host/bin/opkg" ] && PM_BIN="${FRIENDLYWRT_SRC}/staging_dir/host/bin/opkg"
         if [ -z "$PM_BIN" ]; then
           echo "ERROR: neither apk nor opkg found under ${FRIENDLYWRT_SRC}/staging_dir/host/bin/"
           exit 1
@@ -157,44 +150,28 @@ jobs:
           fi
         fi
 
-        host_pm_filename="host-pm-${{ matrix.VERSION }}.tgz"
-        tar czf ../artifact/${host_pm_filename} "$PM_BIN"
-        echo "host_pm_filename=$host_pm_filename" >> $GITHUB_OUTPUT
+        host_pm_filename="host-pm-${TARGET_VERSION}.tgz"
+        tar czf "../artifact/${host_pm_filename}" "$PM_BIN"
+        echo "host_pm_filename=${host_pm_filename}" >> "$GITHUB_OUTPUT"
 
-    - name: Upload rootfs package
-      uses: svenstaro/upload-release-action@v2
+    - name: Upload intermediate rootfs and host-pm artifacts
+      uses: actions/upload-artifact@v4
       with:
-        repo_token: ${{ secrets.GITHUB_TOKEN }}
-        file: ./artifact/${{ steps.create_rootfs_package.outputs.rootfs_filename }}
-        asset_name: ${{ steps.create_rootfs_package.outputs.rootfs_filename }}
-        tag: ${{ needs.prepare_release.outputs.release_tag }}
-        overwrite: true
-
-    - name: Upload host package-manager bundle
-      if: matrix.SET == 'non-docker'
-      uses: svenstaro/upload-release-action@v2
-      with:
-        repo_token: ${{ secrets.GITHUB_TOKEN }}
-        file: ./artifact/${{ steps.create_host_pm_package.outputs.host_pm_filename }}
-        asset_name: ${{ steps.create_host_pm_package.outputs.host_pm_filename }}
-        tag: ${{ needs.prepare_release.outputs.release_tag }}
-        overwrite: true
+        name: r76s-friendlywrt-stage
+        path: |
+          ./artifact/rootfs-friendlywrt-25.12.tgz
+          ./artifact/host-pm-25.12.tgz
+          ./artifact/openwrt-config-verify.txt
+        retention-days: 2
 
   build_img:
-    needs: [prepare_release,build_friendlywrt]
+    needs: build_friendlywrt
     runs-on: ubuntu-22.04
-    if: github.event.repository.owner.id == github.event.sender.id
-
-    strategy:
-      matrix:
-        VERSION: ['25.12', '24.10']
-        CPU: [rk3328, rk3528, rk3399, rk3566, rk3568, rk3576, rk3588]
-        SET: [docker, non-docker]
     steps:
     - name: Checkout
       uses: actions/checkout@v4
 
-    - name: Initialization environment
+    - name: Initialize build environment
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
@@ -205,6 +182,7 @@ jobs:
         sed -i -e 's/^(cat fa-toolchain/# (cat fa-toolchain/g' install.sh
         sed -i -e 's/^(tar xf fa-toolchain/# (tar xf fa-toolchain/g' install.sh
         sudo -E bash ./install.sh
+        sudo apt-get install -y device-tree-compiler
         git config --global user.name 'GitHub Actions'
         git config --global user.email 'noreply@github.com'
         git config --global color.ui false
@@ -213,14 +191,15 @@ jobs:
         mkdir -p ./artifact
         sudo swapoff -a || true
         sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk /usr/local/share/boost /opt/ghc 2>/dev/null || true
+        df -h
         echo "cores: $(nproc)"
 
-    - name: Download source
+    - name: Download RK3576 BSP source (kernel 6.1.141 / u-boot / sd-fuse)
       run: |
-        mkdir project
+        mkdir -p project
         cd project
-        repo init --depth=1 -u https://github.com/friendlyarm/friendlywrt_manifests -b master-v${{ matrix.VERSION }} \
-                -m ${{ matrix.CPU }}.xml --repo-url=https://github.com/friendlyarm/repo  --no-clone-bundle
+        repo init --depth=1 -u https://github.com/friendlyarm/friendlywrt_manifests -b master-v${TARGET_VERSION} \
+                -m ${TARGET_CPU}.xml --repo-url=https://github.com/friendlyarm/repo --no-clone-bundle
 
         repo sync -c kernel --no-clone-bundle
         repo sync -c u-boot --no-clone-bundle
@@ -229,172 +208,154 @@ jobs:
         repo sync -c device/common --no-clone-bundle
         repo sync -c device/friendlyelec --no-clone-bundle
         repo sync -c scripts --no-clone-bundle
-        repo sync -c scripts/sd-fuse  --no-clone-bundle
-        repo sync -c toolchain  --no-clone-bundle
+        repo sync -c scripts/sd-fuse --no-clone-bundle
+        repo sync -c toolchain --no-clone-bundle
 
-    - name: Download friendlywrt rootfs (non-docker)
-      if: matrix.SET == 'non-docker'
-      uses: robinraju/release-downloader@v1.6
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Download intermediate rootfs and host-pm artifacts
+      uses: actions/download-artifact@v4
       with:
-        repository: ${{ github.repository }}
-        tag: ${{ needs.prepare_release.outputs.release_tag }}
-        fileName: "rootfs-friendlywrt-${{ matrix.VERSION }}.tgz"
+        name: r76s-friendlywrt-stage
+        path: ./stage
 
-    - name: Download friendlywrt rootfs (docker)
-      if: matrix.SET == 'docker'
-      uses: robinraju/release-downloader@v1.6
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        repository: ${{ github.repository }}
-        tag: ${{ needs.prepare_release.outputs.release_tag }}
-        fileName: "rootfs-friendlywrt-${{ matrix.VERSION }}-docker.tgz"
-
-    - name: Download host package-manager bundle
-      uses: robinraju/release-downloader@v1.6
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        repository: ${{ github.repository }}
-        tag: ${{ needs.prepare_release.outputs.release_tag }}
-        fileName: "host-pm-${{ matrix.VERSION }}.tgz"
-
-    - name: Prepare config
+    - name: Prepare NanoPi R76S build configuration and rootfs overlay
       id: config
       run: |
         cd project
-        case ${{ matrix.CPU }} in
-        rk3328)
-          MODEL=R2S-R2C-Series
-          ;;
-        rk3528)
-          MODEL=R28S-Zero2-NEO3Plus-Series
-          ;;
-        rk3399)
-          MODEL=R4S-Series
-          ;;
-        rk3568)
-          MODEL=R5S-R5C-Series
-          ;;
-        rk3566)
-          MODEL=R3S-Series
-          ;;
-        rk3576)
-          MODEL=M5-R76S-Series
-          ;;
-        rk3588)
-          MODEL=T6-R6S-R6C-M6-Series
-          ;;
-        *)
-          echo "unknow cpu"
-          exit 1
-          ;;
-        esac
-        [ "${{ matrix.SET }}" == "docker" ] && SUFFIX="-docker"
-        IMG_FILE=${MODEL}-FriendlyWrt-${{ matrix.VERSION }}${SUFFIX}.img
-        TGZ_FILE=images-${MODEL}-FriendlyWrt-${{ matrix.VERSION }}${SUFFIX}.tgz
-        DIST_DIR=friendlywrt$(echo ${{ matrix.VERSION }}|awk -F . '{print $1}')${SUFFIX}
+        IMG_FILE="${TARGET_MODEL}-FriendlyWrt-${TARGET_FULL_VERSION}.img"
+        TGZ_FILE="images-${TARGET_MODEL}-FriendlyWrt-${TARGET_FULL_VERSION}.tgz"
+        DIST_DIR="friendlywrt25"
+        CONFIG="rockchip"
 
-        CONFIG=rockchip${SUFFIX}
+        rm -rf r76s-audio-ll-files
+        cp -af ../files r76s-audio-ll-files
+        chmod 0755 r76s-audio-ll-files/install.sh
+        chmod 0755 r76s-audio-ll-files/usr/libexec/platform/packet-steering.sh
+
         cat > .current_config.mk <<EOL
-        . device/friendlyelec/${{ matrix.CPU }}/base.mk
+        . device/friendlyelec/${TARGET_CPU}/base.mk
         TARGET_IMAGE_DIRNAME=${DIST_DIR}
         TARGET_FRIENDLYWRT_CONFIG=${CONFIG}
         TARGET_SD_RAW_FILENAME=${IMG_FILE}
+        FRIENDLYWRT_FILES+=(r76s-audio-ll-files)
         EOL
 
-        echo "img_filename=$IMG_FILE" >> $GITHUB_OUTPUT
-        echo "archive_filename=$TGZ_FILE" >> $GITHUB_OUTPUT
-        echo "dist_dir=$DIST_DIR" >> $GITHUB_OUTPUT
-        echo "suffix=$SUFFIX" >> $GITHUB_OUTPUT
+        echo "img_filename=${IMG_FILE}" >> "$GITHUB_OUTPUT"
+        echo "archive_filename=${TGZ_FILE}" >> "$GITHUB_OUTPUT"
+        echo "dist_dir=${DIST_DIR}" >> "$GITHUB_OUTPUT"
 
-    - name: Unpack friendlywrt rootfs
+    - name: Unpack FriendlyWrt rootfs and host package manager
       run: |
         cd project
-        SUFFIX="${{ steps.config.outputs.suffix }}"
-        tar xzf "../rootfs-friendlywrt-${{ matrix.VERSION }}${SUFFIX}.tgz"
+        tar xzf "../stage/rootfs-friendlywrt-${TARGET_VERSION}.tgz"
+        tar xzf "../stage/host-pm-${TARGET_VERSION}.tgz"
 
-    - name: Unpack host package-manager bundle
+    - name: Compile U-Boot
       run: |
         cd project
-        tar xzf "../host-pm-${{ matrix.VERSION }}.tgz"
-
-    - name: Compile uboot and kernel
-      run: |
-        cd project
-        ## If you need to modify the kernel configuration, please edit the script below
-        # source ../scripts/custome_kernel_config.sh
-
         ./build.sh uboot
-        ./build.sh kernel
 
-        ## If you want to compile a driver from source, here is an example
-        # case ${{ matrix.CPU }} in
-        # rk3568)
-        #     ../scripts/3rd/add_r8125.sh
-        #     ;;
-        # esac
+    - name: Apply Low-Latency kernel config, R76S DTS trim, and pre-flight verification
+      run: |
+        cd project
+        bash ../scripts/custome_kernel_config.sh
 
-    - name: Build sd image
+    - name: Compile RK3576 Kernel (6.1.141 + r8125, skipping extra Wi-Fi drivers)
+      run: |
+        cd project
+        BUILD_THIRD_PARTY_DRIVER=0 ./build.sh kernel
+
+    - name: Verify compiled kernel config, modules, and R76S DTB
+      run: |
+        cd project
+        bash ../scripts/verify_kernel_build.sh ../artifact/kernel-build-verify.txt
+
+    - name: Build NanoPi R76S microSD image (.img.gz)
       id: build_sd_image
       run: |
         cd project
         ./build.sh sd-img
-        mv out/${{ steps.config.outputs.img_filename }} ../artifact/
 
-        # package images-xyz.tgz
+        if [ -f "out/${{ steps.config.outputs.img_filename }}.gz" ]; then
+          mv "out/${{ steps.config.outputs.img_filename }}.gz" ../artifact/
+          rm -f "out/${{ steps.config.outputs.img_filename }}"
+        elif [ -f "out/${{ steps.config.outputs.img_filename }}" ]; then
+          mv "out/${{ steps.config.outputs.img_filename }}" ../artifact/
+          gzip -f "../artifact/${{ steps.config.outputs.img_filename }}"
+        else
+          echo "ERROR: expected SD image not found under project/out/"
+          ls -la out/
+          exit 1
+        fi
+
+        # Package images-xyz.tgz (for eMMC Tools)
         pushd scripts/sd-fuse/ > /dev/null
         if [ ! -d "${{ steps.config.outputs.dist_dir }}" ]; then
-            echo "ERROR: image directory ${{ steps.config.outputs.dist_dir }} not found under scripts/sd-fuse/"
-            ls -la
-            exit 1
+          echo "ERROR: image directory ${{ steps.config.outputs.dist_dir }} not found under scripts/sd-fuse/"
+          ls -la
+          exit 1
         fi
-        archive_dir="${{ steps.config.outputs.dist_dir }}-${{ matrix.CPU }}"
+        archive_dir="${{ steps.config.outputs.dist_dir }}-${TARGET_CPU}"
         mv "${{ steps.config.outputs.dist_dir }}" "${archive_dir}"
         tar czf "${{ steps.config.outputs.archive_filename }}" "${archive_dir}"
-        mv ${{ steps.config.outputs.archive_filename }} ../../../artifact/
+        mv "${{ steps.config.outputs.archive_filename }}" ../../../artifact/
         popd > /dev/null
 
-        cd ../artifact/
-        gzip *.img
+        # Combine verification report and generate SHA-256 checksums
+        {
+          echo "=== OpenWrt Config Verification ==="
+          cat ../stage/openwrt-config-verify.txt
+          echo ""
+          echo "=== Kernel & DTB Build Verification ==="
+          cat ../artifact/kernel-build-verify.txt
+        } > ../artifact/r76s-build-verification.txt
+        rm -f ../artifact/kernel-build-verify.txt
 
-    - name: Upload images-XYZ.tgz to release
-      uses: svenstaro/upload-release-action@v2
+        cd ../artifact
+        sha256sum "${{ steps.config.outputs.img_filename }}.gz" \
+                  "${{ steps.config.outputs.archive_filename }}" \
+                  r76s-build-verification.txt > SHA256SUMS.txt
+        cat SHA256SUMS.txt
+
+    - name: Upload final R76S images as workflow artifact
+      uses: actions/upload-artifact@v4
       with:
-        repo_token: ${{ secrets.GITHUB_TOKEN }}
-        file: ./artifact/${{ steps.config.outputs.archive_filename }}
-        asset_name: ${{ steps.config.outputs.archive_filename }}
-        tag: ${{ needs.prepare_release.outputs.release_tag }}
-        overwrite: true
+        name: NanoPi-R76S-Audio-LL-FriendlyWrt-25.12.5
+        path: |
+          ./artifact/${{ steps.config.outputs.img_filename }}.gz
+          ./artifact/${{ steps.config.outputs.archive_filename }}
+          ./artifact/r76s-build-verification.txt
+          ./artifact/SHA256SUMS.txt
+        retention-days: 14
 
-    - name: Upload XYZ.img.gz to release
-      uses: svenstaro/upload-release-action@v2
-      with:
-        repo_token: ${{ secrets.GITHUB_TOKEN }}
-        file: ./artifact/${{ steps.config.outputs.img_filename }}.gz
-        asset_name: ${{ steps.config.outputs.img_filename }}.gz
-        tag: ${{ needs.prepare_release.outputs.release_tag }}
-        overwrite: true
-
-  cleanup_intermediate_assets:
-    needs: [prepare_release, build_img]
-    runs-on: ubuntu-22.04
-    if: github.event.repository.owner.id == github.event.sender.id
-    steps:
-    - name: Delete intermediate assets from release
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RELEASE_TAG: ${{ needs.prepare_release.outputs.release_tag }}
+    - name: Resolve release tag
+      if: inputs.publish_release != false
+      id: release_tag
       run: |
-        gh release view "$RELEASE_TAG" \
-          --repo "$GITHUB_REPOSITORY" \
-          --json assets \
-          --jq '.assets[] | select(.name | startswith("rootfs-friendlywrt-") or startswith("host-pm-")) | .name' \
-        | while read -r asset; do
-            [ -z "$asset" ] && continue
-            echo "Deleting asset: $asset"
-            gh release delete-asset "$RELEASE_TAG" "$asset" --yes --repo "$GITHUB_REPOSITORY"
-          done
+        if [ -n "${{ inputs.release_tag }}" ]; then
+          tag="${{ inputs.release_tag }}"
+        else
+          tag="R76S-Audio-LL-25.12.5-$(date +%Y%m%d-%H%M)"
+        fi
+        echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
+    - name: Publish GitHub Release
+      if: inputs.publish_release != false
+      uses: softprops/action-gh-release@v2
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ steps.release_tag.outputs.tag }}
+        name: "NanoPi R76S Audio Low-Latency FriendlyWrt 25.12.5 (${{ steps.release_tag.outputs.tag }})"
+        body: |
+          NanoPi R76S Minimal Audio Low-Latency build (FriendlyWrt 25.12.5 / Linux 6.1.141).
+          - Preemption: CONFIG_PREEMPT=y, CONFIG_HZ=1000, CONFIG_NO_HZ_IDLE=y
+          - Preserved: conservative governor, full thermal protection, r8125 driver, nftables/fw4
+          - DTS disabled (rk3576-nanopi5-rev02.dts): adc0-keys, rknpu/rknpu_mmu, HDMI/CEC/VOP display pipeline
+          - Preloaded: /usr/libexec/platform/packet-steering.sh (A53 pure RPS: eth0->CPU1, eth1->CPU2)
+        draft: false
+        prerelease: false
+        files: |
+          ./artifact/${{ steps.config.outputs.img_filename }}.gz
+          ./artifact/${{ steps.config.outputs.archive_filename }}
+          ./artifact/r76s-build-verification.txt
+          ./artifact/SHA256SUMS.txt
